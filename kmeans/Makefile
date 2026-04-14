@@ -1,26 +1,19 @@
-## ------------------------------------------------------- ##
-## MAC CHECK                                               ##
-## kextstat | grep -i cuda
-## if empty: 
-## sudo kextload /System/Library/Extensions/CUDA.kext 
-## ------------------------------------------------------- ##
+# Simple standalone Makefile (replaces the old cutil/common.mk dependency).
+# Requires: nvcc, GLEW, freeglut.
 
-EXECUTABLE      := kmeans
+EXECUTABLE := kmeans
+SRC        := kmeans.cu
 
-# Cuda source files (compiled with cudacc)
-CUFILES_sm_11   := kmeans.cu
-CUDEPS		:= 
-# C/C++ source files (compiled with gcc / c++)
-CCFILES         := \
+NVCC       ?= nvcc
+NVCCFLAGS  ?= -O2 -std=c++11
+LIBS       := -lGL -lGLU -lglut -lGLEW -lcuda
 
-# Additional compiler flags and LIBs to include
-USEGLLIB         := 1
-USEGLUT          := 1
-USERENDERCHECKGL := 1
+all: $(EXECUTABLE)
 
-# all the standard cuda rules
-ROOTBINDIR = ./bin
-include ../../common/common.mk
+$(EXECUTABLE): $(SRC)
+	$(NVCC) $(NVCCFLAGS) $< -o $@ $(LIBS)
 
+clean:
+	rm -f $(EXECUTABLE) output.txt
 
-LIB += -lcuda
+.PHONY: all clean

@@ -3,19 +3,17 @@
 #include <string.h>
 #include <iostream>
 #include <cuda.h>
-#include <cutil.h>
+#include <cuda_runtime.h>
 #include <time.h>
-#include <device_functions.h>
-#include "cutil_inline.h"
-#include <shrQATest.h>
+#include <sys/time.h>
 #include <math.h>
+#include <float.h>
 
-
-    // OpenGL Graphics includes
+// OpenGL Graphics includes
 #include <GL/glew.h>
 #ifdef _WIN32
 #include <GL/wglew.h>
-#endif 
+#endif
 #if defined(__APPLE__) || defined(__MACOSX)
 #include <GLUT/glut.h>
 #else
@@ -23,52 +21,29 @@
 #endif
 
 /*
- 
- TODO:
- 
- ripulire il codice opengl
- spostare il ricalcolo del centroide nel kernel cuda
- parametrizzare il numero dei kernel e il nome del file di testo.
- ricreare uno storico per ogni centroide.
- 
- Spostare nelle funzioni dove � possibile.
- cercare lo zoom da mandelbrot
- 
- ATTENZIONE per come � implementata adesso � inutile ricaricare i dati dei centroidi dal device
- 
- h_odata
- */
-
-
-/*
- Data on Device : 
- valpoint d_idata
- __constant__ centroid constData
- [d_centroids is not use anymore] now is used constData
- 
- Data on Host : 
- valpoint h_idata
- centroid h_centroids
- 
- */
-
-
-/*
- 
- STEPS OF THE ALGORITHM: 
+ STEPS OF THE ALGORITHM:
  Step 1: Place randomly initial group centroids into the 2d space.
  Step 2: Assign each object to the group that has the closest centroid.
  Step 3: Recalculate the positions of the centroids.
  Step 4: If the positions of the centroids didn't change go to the next step, else go to Step 2.
- Step 5: End 
+ Step 5: End
  */
 
+// Simple CUDA error-check macro (replacement for deprecated cutil)
+#define CUDA_CHECK(call)                                                      \
+    do {                                                                      \
+        cudaError_t _err = (call);                                            \
+        if (_err != cudaSuccess) {                                            \
+            fprintf(stderr, "CUDA error %s:%d: %s\n", __FILE__, __LINE__,     \
+                    cudaGetErrorString(_err));                                \
+            exit(EXIT_FAILURE);                                               \
+        }                                                                     \
+    } while (0)
 
-    // Constants -----------------------------------------------------------------
+// Constants -----------------------------------------------------------------
 
-#define kWindowWidth	1024
-#define kWindowHeight	720
-#define namefile "gps/firenze.gps"
+#define kWindowWidth    1024
+#define kWindowHeight   720
 
 #define XLucca 43.8
 #define YLucca 10.5
@@ -82,18 +57,19 @@
 #define offsetLongLucca -300.0
 #define offsetLatLucca  300.0
 
+#define THREADS_PER_BLOCK 512
+
 typedef struct {
     float x;
     float y;
     int index_cluster;
-}valpoint;
+} valpoint;
 
 typedef struct {
     float x;
     float y;
     unsigned long numMembers;
-        //centroid * history;
-}centroid;
+} centroid;
 
 
 static valpoint* h_idata;
@@ -102,521 +78,387 @@ static unsigned long numElements;
 static unsigned long numClusters = 68;
 static const char* input_file;
 static const char* output_file = "output.txt";
+static GLfloat* g_colorArray = NULL; // persistent color palette, generated once
 
-    // Function Prototypes -------------------------------------------------------
+// Function Prototypes -------------------------------------------------------
 
 GLvoid InitGL(GLvoid);
 GLvoid DrawGLScene(GLvoid);
-GLvoid glCircle3f(GLfloat x, GLfloat y, GLfloat radius); 
+GLvoid glCircle3f(GLfloat x, GLfloat y, GLfloat radius);
 
 
-    // InitGL -------------------------------------------------------------------
+// InitGL -------------------------------------------------------------------
 
 GLvoid InitGL(GLvoid)
 {
-    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);		// This Will Clear The Background Color To Black
-        //Setup a 2D projection
-    glMatrixMode (GL_PROJECTION);
-    glLoadIdentity ();                          // Reset The Projection Matrix
-    glOrtho (0, kWindowWidth, kWindowHeight, 0, 0, 1);
-    glDisable(GL_DEPTH_TEST);
-        // Calculate The Aspect Ratio Of The Window
-    glMatrixMode (GL_MODELVIEW);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
-    
-    
+    glOrtho(0, kWindowWidth, kWindowHeight, 0, 0, 1);
+    glDisable(GL_DEPTH_TEST);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
 }
 
 
-    // DrawGLScene --------------------------------------------------------------
+// DrawGLScene --------------------------------------------------------------
 
 GLvoid DrawGLScene(GLvoid)
-{    
-	float XX=0,YY=0;
-	float offsetLong=0 , offsetLat = 0;   
-	if (strstr(input_file,"firenze") != NULL){
-		XX = XFirenze;
-		YY = YFirenze;
-		offsetLong = offsetLongFirenze;
-		offsetLat = offsetLatFirenze;
-	}
-	if (strstr(input_file,"lucca") != NULL){
-		XX = XLucca;
-		YY = YLucca;
-		offsetLong = offsetLongLucca;
-		offsetLat = offsetLatLucca;
-	}
-        //Displacement trick for exact pixelization
+{
+    float XX = 0, YY = 0;
+    float offsetLong = 0, offsetLat = 0;
+    if (strstr(input_file, "firenze") != NULL) {
+        XX = XFirenze;
+        YY = YFirenze;
+        offsetLong = offsetLongFirenze;
+        offsetLat = offsetLatFirenze;
+    }
+    if (strstr(input_file, "lucca") != NULL) {
+        XX = XLucca;
+        YY = YLucca;
+        offsetLong = offsetLongLucca;
+        offsetLat = offsetLatLucca;
+    }
+
     glTranslatef(0.375, 0.375, 0);
-        //Draw a scene
     glClear(GL_COLOR_BUFFER_BIT);
-        //glColorPointer(3, GL_FLOAT, 0, colorArray);
-    
-    int i=0,Vertex=0;   
-    GLfloat x1 = 0.0 , y1 = 0.0;
-    
-    
+
+    GLfloat x1 = 0.0, y1 = 0.0;
+
     offsetLong = kWindowWidth * offsetLong / 1440;
     offsetLat = kWindowHeight * offsetLat / 900;
-    
-    GLfloat colorArray [256 * 256][3]; // color array
-    
-        // loop over all vertices 
-    srand (time(NULL)) ;
-    for (int z = 0; z < 256; z++)
-    {
-        for (int x = 0; x < 256; x++)
-        {
-                // VERTEX - vertices are numbered left to right, top to bottom
-            Vertex = (z * 256) + x;
-            
-                // COLOUR - set the values in the color array 
-                // RGB] = set same colour value to all 3 colours
-            colorArray[Vertex][0] = (rand()%255)/255.0;
-            colorArray[Vertex][1] = (rand()%255)/255.0;
-            colorArray[Vertex][2] = (rand()%255)/255.0;
-                //printf("%f    %f    %f  \n",colorArray[Vertex][0],colorArray[Vertex][1],colorArray[Vertex][2]);
-            
-            
-        }
-    }
-    
-    for (i=0; i<numElements; i++) {    
-        x1 = (h_idata[i].x-XX);
-        y1 = (h_idata[i].y-YY);
-        
-            //26000 : 1440 = fattoreLong : kWindowWidth --->   fattoreLong = kWindowWidth * 26000 / 1440
-        x1 = x1*(kWindowWidth * 26000 / 1440)+offsetLong;
-        y1 = y1*(kWindowHeight * 13000 / 900)+offsetLat;
-        
-        /*if (x1 > kWindowWidth || y1>kWindowHeight){
-         printf("Lat: %f --> px: %f \t Long: %f --> px: %f \n",h_idata[i].x,x1,h_idata[i].y,y1);
-         
-         getchar();
-         }*/
-        
-        glBegin(GL_POINTS);// Start Drawing A Point
-        glColor3f(colorArray[h_idata[i].index_cluster][0],colorArray[h_idata[i].index_cluster][1],colorArray[h_idata[i].index_cluster][2]);
+
+    // Draw all points. Hoist glBegin/glEnd out of the loop.
+    glBegin(GL_POINTS);
+    for (unsigned long i = 0; i < numElements; i++) {
+        x1 = (h_idata[i].x - XX);
+        y1 = (h_idata[i].y - YY);
+
+        x1 = x1 * (kWindowWidth * 26000 / 1440) + offsetLong;
+        y1 = y1 * (kWindowHeight * 13000 / 900) + offsetLat;
+
+        int ci = h_idata[i].index_cluster;
+        if (ci < 0) ci = 0;
+        if (ci >= 256 * 256) ci = (256 * 256) - 1;
+        glColor3f(g_colorArray[ci * 3 + 0],
+                  g_colorArray[ci * 3 + 1],
+                  g_colorArray[ci * 3 + 2]);
         glVertex2f(x1, y1);
-        glEnd();   
-        
-            //printf("Lat: %f --> px: %f \t Long: %f --> px: %f   index cluster : %i    \n",h_idata[i].x,x1,h_idata[i].y,y1,h_idata[i].index_cluster);
-        
     }
-    
-        //disegno i centroidi
-    for (i=0;i<numClusters;i++){
-        x1 = (h_centroids[i].x-XX);
-        y1 = (h_centroids[i].y-YY);
-        
-        x1 = x1*(kWindowWidth * 26000 / 1440)+offsetLong;
-        y1 = y1*(kWindowHeight * 13000 / 900)+offsetLat;
-        glColor3f(colorArray[i][0],colorArray[i][1],colorArray[i][2]);
-        glCircle3f(x1,y1,5.0);
+    glEnd();
+
+    // draw the centroids
+    for (unsigned long i = 0; i < numClusters; i++) {
+        x1 = (h_centroids[i].x - XX);
+        y1 = (h_centroids[i].y - YY);
+
+        x1 = x1 * (kWindowWidth * 26000 / 1440) + offsetLong;
+        y1 = y1 * (kWindowHeight * 13000 / 900) + offsetLat;
+        glColor3f(g_colorArray[i * 3 + 0],
+                  g_colorArray[i * 3 + 1],
+                  g_colorArray[i * 3 + 2]);
+        glCircle3f(x1, y1, 5.0);
     }
-    
-    
-        // When we've finished rendering the scene, we display it with
+
     glutSwapBuffers();
-    
 }
 
-    // OpenGL keyboard function
+// OpenGL keyboard function
 void keyboardFunc(unsigned char k, int, int)
 {
-    switch (k){
+    switch (k) {
         case '\033':
         case 'q':
         case 'Q':
             printf("Shutting down...\n");
             exit(EXIT_SUCCESS);
             break;
-            
     }
 }
 
-__constant__ centroid constData[4096];
-__global__ void KmeansKernel( valpoint* g_idata, centroid* g_centroids, int numClusters,int numElements) {
-    
-    unsigned long valindex = blockIdx.x * 512 + threadIdx.x ;
-    
-    if (valindex < numElements){
-        int k, myCentroid;
-        float minDistance;
-        float euclideDistance;
-        
-        float X_sumCentroid = 0, Y_sumCentroid = 0;
-        int countCentroid= 0;
-        
-        minDistance = 0xFFFFFFFF;
-        
-        for (k = 0; k<numClusters; k++){//per ogni valore della lista viene calcolata la distanza con il centroide di ogni cluster
-                // calcolando le distanze controllo di quale cluster fa parte
-            euclideDistance = (float)sqrt((pow(g_idata[valindex].x - g_centroids[k].x,2) + pow(g_idata[valindex].y - g_centroids[k].y,2)));
-            if (euclideDistance < minDistance) {
-                minDistance = euclideDistance;			
+// Assignment kernel: compute the closest centroid for each data point.
+__global__ void AssignKernel(valpoint* g_idata, const centroid* g_centroids,
+                             int numClusters, unsigned long numElements)
+{
+    unsigned long valindex = (unsigned long)blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (valindex < numElements) {
+        int myCentroid = 0;
+        float minDistance = FLT_MAX;
+
+        float px = g_idata[valindex].x;
+        float py = g_idata[valindex].y;
+
+        for (int k = 0; k < numClusters; k++) {
+            float dx = px - g_centroids[k].x;
+            float dy = py - g_centroids[k].y;
+            float d2 = dx * dx + dy * dy; // squared distance is monotonically equivalent
+            if (d2 < minDistance) {
+                minDistance = d2;
                 myCentroid = k;
             }
         }
-        
-        g_idata[valindex].index_cluster = myCentroid;
-            //g_centroids[myCentroid].numMembers++;
-        
-        __syncthreads();
-        
-        
-            // quando hanno finito tutti i thread magari posso fare qualcosa che puo' essere paralizzata, come ad esempio il ricalcolo del centroide
 
-        if (valindex < numClusters) {
-            countCentroid= 0;
-            X_sumCentroid=0;
-            Y_sumCentroid=0;
-                // faccio calcolare per ognuno di dei cluster il nuovo centroide
-                //            printf("VALINDEX : %i \n\n",valindex);    
-                //getchar();
-            for (int i=0;i<numElements;i++){
-                    //printf("value %f   %f  Cluster %i  \n",h_odata[i].x,h_odata[i].y,h_odata[i].index_cluster);
-                if (g_idata[i].index_cluster == valindex){
-                    X_sumCentroid += g_idata[i].x;
-                    Y_sumCentroid += g_idata[i].y;
-                    countCentroid++;
-                }
+        g_idata[valindex].index_cluster = myCentroid;
+    }
+}
+
+// Recalculation kernel: one thread per cluster, runs AFTER AssignKernel.
+// Split into its own kernel to guarantee a global synchronization between the
+// two phases (the previous implementation had a cross-block race using only
+// __syncthreads()).
+__global__ void RecalcCentroidsKernel(const valpoint* g_idata,
+                                      centroid* g_centroids,
+                                      int numClusters,
+                                      unsigned long numElements)
+{
+    int cidx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (cidx < numClusters) {
+        float X_sum = 0.0f, Y_sum = 0.0f;
+        unsigned long count = 0;
+
+        for (unsigned long i = 0; i < numElements; i++) {
+            if (g_idata[i].index_cluster == cidx) {
+                X_sum += g_idata[i].x;
+                Y_sum += g_idata[i].y;
+                count++;
             }
-            if (countCentroid > 0){
-                g_centroids[valindex].x = (float)(X_sumCentroid/countCentroid);
-                g_centroids[valindex].y = (float)(Y_sumCentroid/countCentroid);
-            }
-            g_centroids[valindex].numMembers = countCentroid;
-            
         }
-        
-        
-            // atomicAdd(c,changes);
-        __syncthreads();
-        
-        
-        
+        if (count > 0) {
+            g_centroids[cidx].x = X_sum / (float)count;
+            g_centroids[cidx].y = Y_sum / (float)count;
+        }
+        g_centroids[cidx].numMembers = count;
     }
 }
 
 
-
-GLvoid glCircle3f(GLfloat x, GLfloat y, GLfloat radius) 
-{ 
-    float angle; 
-    glLineWidth(1.0f); 
-    glBegin(GL_LINE_LOOP); 
-    for(int i = 0; i < 100; i++) { 
-        angle = i*2*M_PI/100; 
-        glVertex2f(x + (cos(angle) * radius), y + (sin(angle) * radius)); 
-    } 
-    glEnd(); 
+GLvoid glCircle3f(GLfloat x, GLfloat y, GLfloat radius)
+{
+    float angle;
+    glLineWidth(1.0f);
+    glBegin(GL_LINE_LOOP);
+    for (int i = 0; i < 100; i++) {
+        angle = i * 2 * M_PI / 100;
+        glVertex2f(x + (cos(angle) * radius), y + (sin(angle) * radius));
+    }
+    glEnd();
 }
 
 
-
-
-
-/*INIZIO MAIN */
-int main( int argc, char** argv) 
+int main(int argc, char** argv)
 {
-	if (argc != 3){
-		printf("params : nameinputfile NumKluster");
-		return 1;
-	}
+    if (argc != 3) {
+        printf("params : nameinputfile NumKluster\n");
+        return 1;
+    }
 
-	numClusters = atoi(argv[2]);
+    long requestedClusters = atol(argv[2]);
+    if (requestedClusters < 1) {
+        printf("Il valore di k deve essere un intero maggiore di 1, verra' utilizzato il default 68\n");
+        numClusters = 68;
+    } else {
+        numClusters = (unsigned long)requestedClusters;
+    }
 
-	if (numClusters<1){
-		printf("Il valore di k deve essere un intero maggiore di 1, verrà utilizzzato il default 68" );
-		numClusters = 68;
-	}
-	
-	input_file = argv[1];
-	
+    input_file = argv[1];
+
     unsigned int mem_size;
     float gridDimension = 0;
-    valpoint *d_idata, *h_odata;
-    centroid *d_centroids;
-    centroid* h_ocentroids;
-    
-    float changes =0,change;
-    int i=0;
-    
+    valpoint *d_idata = NULL;
+    centroid *d_centroids = NULL;
+
+    float changes = 0, change;
+    unsigned long i = 0;
+
     timeval start;
     gettimeofday(&start, NULL);
-    
-    CUT_DEVICE_INIT(argc, argv);
-        //CUT_SAFE_CALL( cutCreateTimer( &timer));
-    
-    
-    
+
+    // Initialize CUDA device
+    int deviceCount = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&deviceCount));
+    if (deviceCount == 0) {
+        fprintf(stderr, "No CUDA devices found.\n");
+        return -1;
+    }
+    CUDA_CHECK(cudaSetDevice(0));
+
     /***************************************************/
-        // initialize the memory reading from text file
-    char *line = NULL;
-    char linefix[120];
-    FILE *inFilePtr;
-    inFilePtr = fopen(input_file, "r+");
-        
-	if (inFilePtr == NULL) {
-	   printf("Failed to open file %s",input_file);
-	   return -1;
-	}    
-        //calculate number of points from text file
-    while ( fgets ( linefix, sizeof linefix, inFilePtr ) != NULL ) /* read a line */{
+    // initialize the memory reading from text file
+    char linefix[256];
+    char urlbuf[256]; // dedicated buffer for the HTTP URL field
+    FILE *inFilePtr = fopen(input_file, "r");
+
+    if (inFilePtr == NULL) {
+        printf("Failed to open file %s\n", input_file);
+        return -1;
+    }
+    // calculate number of points from text file
+    numElements = 0;
+    while (fgets(linefix, sizeof linefix, inFilePtr) != NULL) {
         numElements++;
     }
-    
-        //    numClusters = numElements / 256;
+
     mem_size = numElements * sizeof(valpoint);
-    
-        // allocate host memory
-    h_idata = (valpoint*) malloc( mem_size);
-    h_centroids = (centroid*)malloc (numClusters * sizeof(centroid)); // questi sono quelli inziali e che poi sostituisco via via
-    /*h_ocentroids = (centroid*)malloc (numClusters * sizeof(centroid));*/ // questi sono quelli che recupero dal calcolo sul device
-    /***************************************************/
-    
-    
-    
-    /***************************************************/
-    rewind(inFilePtr); // BOF
-    for (i=0; i<numElements; i++) {
-        
-            //read latitude
-        fscanf(inFilePtr, "%f", &h_idata[i].x);
-            //read longitude
-        fscanf(inFilePtr, "%f", &h_idata[i].y);
-            //read image HTTP [NOT USED]
-        fscanf(inFilePtr, "%s", &line);
-            //printf("Lat: %f   Long %f  \n",x,y);
-        
-        h_idata[i].index_cluster = 999;
+
+    // allocate host memory
+    h_idata = (valpoint*)malloc(mem_size);
+    h_centroids = (centroid*)malloc(numClusters * sizeof(centroid));
+    if (!h_idata || !h_centroids) {
+        fprintf(stderr, "Failed to allocate host buffers\n");
+        return -1;
     }
     /***************************************************/
-    
-    
-    
+
+
     /***************************************************/
-    srand (time(NULL)) ;
-    int randomIndex;
-    for(i = 0; i < numClusters; ++i){
-            //random choose the centroids
-        randomIndex = rand() % numElements;
+    rewind(inFilePtr);
+    for (i = 0; i < numElements; i++) {
+        if (fscanf(inFilePtr, "%f", &h_idata[i].x) != 1) break;
+        if (fscanf(inFilePtr, "%f", &h_idata[i].y) != 1) break;
+        // read image HTTP field into a real buffer (the previous code passed
+        // &line, a char**, which corrupted the stack).
+        if (fscanf(inFilePtr, "%255s", urlbuf) != 1) break;
+
+        h_idata[i].index_cluster = -1;
+    }
+    fclose(inFilePtr);
+    /***************************************************/
+
+
+    /***************************************************/
+    srand(time(NULL));
+    for (i = 0; i < numClusters; ++i) {
+        int randomIndex = rand() % numElements;
         h_centroids[i].x = h_idata[randomIndex].x;
         h_centroids[i].y = h_idata[randomIndex].y;
         h_centroids[i].numMembers = 0;
-        
     }
     /***************************************************/
-    
-    /*for(i = 0; i < numClusters; ++i){
-     printf("%f     %f  \n",h_centroids[i].x,h_centroids[i].y);
-     }*/
-    
-        //CUT_SAFE_CALL( cutStartTimer( timer));
-    int iteration=1;
-    while(1){
-        
-        
-        
-            // allocate device memory for data points
-        CUDA_SAFE_CALL(cudaMalloc( (void**) &d_idata, mem_size));
-            // copy data points to device  [src] d_idata -> [destination] h_idata
-        CUDA_SAFE_CALL(cudaMemcpy(d_idata,h_idata, mem_size, cudaMemcpyHostToDevice) );
-        
-            // allocate device memory for data points
-        CUDA_SAFE_CALL(cudaMalloc( (void**) &d_centroids, sizeof(centroid)* numClusters));
-        
-            // copy centroids to device: [src symbol] h_centroids -> [destination device] constData (or d_centroids)
-        CUDA_SAFE_CALL(cudaMemcpy(d_centroids, h_centroids,sizeof(centroid)* numClusters,cudaMemcpyHostToDevice));
-        
-            // setup execution parameters
-        
-            //printf("%i \n",numElements);
-        
-        
-        /***************************************************/    
-            //numero elenti:  54597 (COME SUDDIVIDERLI???) (faccio eseguire un po' piu di thread? e poi dentro non faccio niente se l'id del thread � maggiore del numero di elementi
-        
-        gridDimension = (float)numElements / 512; // per adesso la dimensione � fissata a 512 x 1 x 1 poi facciamo altre prove
-        
-        dim3 grid(ceil(gridDimension), 1); //2048 blocks.
-            // numElements can be up to 32 Mega samples
-        dim3 threads( 512, 1, 1); // each block having 512 threads. The maximum is 768
-        
-        /***************************************************/
-        
-        
-            //printf("Main thread: about to dispatch kernel...\n");
-        
-        KmeansKernel<<< grid, threads >>>(d_idata, d_centroids, numClusters, numElements/*,&changes*/);
-        
-            // check if kernel execution generated and error
-        CUT_CHECK_ERROR("Kernel execution failed");
-            //allocate mem for the result on host side
-        
-        
-        h_odata = (valpoint*) malloc( mem_size);
-        h_ocentroids = (centroid*)malloc (numClusters * sizeof(centroid));
-        
-            // copy result from device to host
-        CUDA_SAFE_CALL( cudaMemcpy( h_odata,d_idata, mem_size, cudaMemcpyDeviceToHost) );
-        CUDA_SAFE_CALL( cudaMemcpy( h_ocentroids,d_centroids, sizeof(centroid)* numClusters, cudaMemcpyDeviceToHost) );
-        
-        
-            //ricalcolo il centro di massa
-            //questa parte adesso �  eseguita sul device per aumentare il livello di parallelismo.
-        /***************************************************/
-        /*changes = 0;
-         valindex=0;
-         while (valindex < numClusters) {
-         countCentroid= 0;
-         X_sumCentroid=0;
-         Y_sumCentroid=0;
-         // faccio calcolare per ognuno di dei cluster il nuovo centroide
-         //            printf("VALINDEX : %i \n\n",valindex);    
-         //getchar();
-         for (int i=0;i<numElements;i++){
-         //printf("value %f   %f  Cluster %i  \n",h_odata[i].x,h_odata[i].y,h_odata[i].index_cluster);
-         if (h_odata[i].index_cluster == valindex){
-         X_sumCentroid += h_odata[i].x;
-         Y_sumCentroid += h_odata[i].y;
-         countCentroid++;
-         }
-         }
-         if (countCentroid > 0){
-         
-         //questo poi pu� essere sommato con atomicSUM CUDA
-         h_ocentroids[valindex].x = (float)(X_sumCentroid/countCentroid);
-         h_ocentroids[valindex].y = (float)(Y_sumCentroid/countCentroid);
-         
-         changes += (float)sqrt((pow(h_centroids[valindex].x - h_ocentroids[valindex].x,2) + pow(h_centroids[valindex].y - h_ocentroids[valindex].y,2)));
-         
-         }
-         h_ocentroids[valindex].numMembers = countCentroid;
-         
-         valindex++;
-         }
-         /***************************************************/
-        
-        
-            
-        
-         change = 0.0;
-         changes = 0.0;
-         for(i = 0; i < numClusters; ++i){
-             change = (float)sqrt((pow(h_centroids[i].x - h_ocentroids[i].x,2) + pow(h_centroids[i].y - h_ocentroids[i].y,2)));
-         
-                 //printf("OLD : %f   %f  count %i -   NEW :  %f %f  Count: %i   Change : %f\n",h_centroids[i].x,h_centroids[i].y,h_centroids[i].numMembers,h_ocentroids[i].x,h_ocentroids[i].y,h_ocentroids[i].numMembers,change);
-         
-             changes+=change;
-         }
-            //printf("changes : %f \n",changes);
-        
-            //getchar();
-        
-        /*int ccc=0;
-        for (i=0;i<numElements;i++){
-            if (h_idata[i].index_cluster != h_odata[i].index_cluster){
-                printf("Cluster 1    %i Cluster2    %i  \n",h_idata[i].index_cluster,h_odata[i].index_cluster);
-                ccc++;
-            }
-            
+
+    // Allocate device memory ONCE (was being re-allocated every iteration).
+    CUDA_CHECK(cudaMalloc((void**)&d_idata, mem_size));
+    CUDA_CHECK(cudaMalloc((void**)&d_centroids, sizeof(centroid) * numClusters));
+
+    // Upload data once, centroids each iteration
+    CUDA_CHECK(cudaMemcpy(d_idata, h_idata, mem_size, cudaMemcpyHostToDevice));
+
+    // Persistent output buffer for centroids
+    centroid* h_ocentroids = (centroid*)malloc(numClusters * sizeof(centroid));
+    if (!h_ocentroids) {
+        fprintf(stderr, "Failed to allocate h_ocentroids\n");
+        return -1;
+    }
+
+    int iteration = 1;
+    const int maxIterations = 100;
+    while (iteration <= maxIterations) {
+        CUDA_CHECK(cudaMemcpy(d_centroids, h_centroids,
+                              sizeof(centroid) * numClusters,
+                              cudaMemcpyHostToDevice));
+
+        gridDimension = (float)numElements / THREADS_PER_BLOCK;
+
+        dim3 grid((unsigned int)ceil(gridDimension), 1);
+        dim3 threads(THREADS_PER_BLOCK, 1, 1);
+
+        // 1) Assignment step
+        AssignKernel<<<grid, threads>>>(d_idata, d_centroids,
+                                        (int)numClusters, numElements);
+        CUDA_CHECK(cudaGetLastError());
+
+        // 2) Centroid recalculation step -- separate launch guarantees global
+        // synchronization between the two phases.
+        dim3 recalcGrid((unsigned int)((numClusters + 127) / 128), 1);
+        dim3 recalcThreads(128, 1, 1);
+        RecalcCentroidsKernel<<<recalcGrid, recalcThreads>>>(
+            d_idata, d_centroids, (int)numClusters, numElements);
+        CUDA_CHECK(cudaGetLastError());
+
+        // copy results from device to host
+        CUDA_CHECK(cudaMemcpy(h_ocentroids, d_centroids,
+                              sizeof(centroid) * numClusters,
+                              cudaMemcpyDeviceToHost));
+
+        change = 0.0f;
+        changes = 0.0f;
+        for (i = 0; i < numClusters; ++i) {
+            float dx = h_centroids[i].x - h_ocentroids[i].x;
+            float dy = h_centroids[i].y - h_ocentroids[i].y;
+            change = sqrtf(dx * dx + dy * dy);
+            changes += change;
         }
-        printf("%i",ccc);
-        getchar();
-        */
-        
-        /*for (i=0;i<numElements;i++){
-         printf("value %f   %f  Cluster %i  \n",h_idata[i].x,h_idata[i].y,h_idata[i].index_cluster);
-         
-         }
-         h_idata = h_odata;
-         
-         getchar();
-         for (i=0;i<numElements;i++){
-         printf("value %f   %f  Cluster %i  \n",h_idata[i].x,h_idata[i].y,h_idata[i].index_cluster);
-         }
-         getchar();*/ 
-        
-        
-            //copio dentro d_idata, d_centroids i nuovi d_odata, d_ocentroids 
-        h_idata = h_odata;
+
+        // swap: use new centroids for next iteration (no leak, reuse buffers)
+        centroid* tmp = h_centroids;
         h_centroids = h_ocentroids;
-        
-        CUDA_SAFE_CALL(cudaFree(d_idata));
-        CUDA_SAFE_CALL(cudaFree(d_centroids));
-        if (changes <0.01)
+        h_ocentroids = tmp;
+
+        if (changes < 0.01f)
             break;
         iteration++;
     }
-    
+
+    // Pull the final cluster assignments back to host.
+    CUDA_CHECK(cudaMemcpy(h_idata, d_idata, mem_size, cudaMemcpyDeviceToHost));
+
+    free(h_ocentroids);
+    CUDA_CHECK(cudaFree(d_idata));
+    CUDA_CHECK(cudaFree(d_centroids));
+
     timeval end;
-	gettimeofday(&end, NULL);
-	double elapsed = end.tv_sec+end.tv_usec/1000000.0 - start.tv_sec-start.tv_usec/1000000.0;
-	
-	
-	printf("Time elapsed : %f \n",elapsed);
-    	
-    printf("Iterations : %i \n",iteration);
-    
-    
-    
-    FILE *fp;
-    fp=fopen("output.txt", "w");
-    
-    for (i=0;i<numElements;i++){
-	 fprintf(fp, "value %f   %f  Cluster %i  \n",h_idata[i].x,h_idata[i].y,h_idata[i].index_cluster);
-	 
-	 }
-    
-    fclose(fp);
-    
-    
+    gettimeofday(&end, NULL);
+    double elapsed = end.tv_sec + end.tv_usec / 1000000.0 - start.tv_sec - start.tv_usec / 1000000.0;
+
+    printf("Time elapsed : %f \n", elapsed);
+    printf("Iterations : %i \n", iteration);
+
+
+    FILE *fp = fopen(output_file, "w");
+    if (fp) {
+        for (i = 0; i < numElements; i++) {
+            fprintf(fp, "value %f   %f  Cluster %i  \n",
+                    h_idata[i].x, h_idata[i].y, h_idata[i].index_cluster);
+        }
+        fclose(fp);
+    }
+
+    // Pre-generate a stable color palette once (was regenerated per frame).
+    g_colorArray = (GLfloat*)malloc(256 * 256 * 3 * sizeof(GLfloat));
+    srand(time(NULL));
+    for (int z = 0; z < 256 * 256; z++) {
+        g_colorArray[z * 3 + 0] = (rand() % 255) / 255.0f;
+        g_colorArray[z * 3 + 1] = (rand() % 255) / 255.0f;
+        g_colorArray[z * 3 + 2] = (rand() % 255) / 255.0f;
+    }
+
+    // Skip the GUI when the environment asks us to (useful for CI/headless).
+    if (getenv("NO_GL") != NULL) {
+        free(h_idata);
+        free(h_centroids);
+        free(g_colorArray);
+        return 0;
+    }
+
     printf("Starting GLUT main loop...\n");
-    printf("\n");
-    printf("Press [q] to exit\n");
-    printf("\n");
-    
-        //inizia la parte che disegna i pixel con opengl
+    printf("\nPress [q] to exit\n\n");
+
     glutInit(&argc, argv);
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH);
-    glutInitWindowSize(kWindowWidth, kWindowHeight); 
-    glutInitWindowPosition (100, 100);
-    glutCreateWindow (argv[0]);
-    
+    glutInitWindowSize(kWindowWidth, kWindowHeight);
+    glutInitWindowPosition(100, 100);
+    glutCreateWindow(argv[0]);
+
     InitGL();
-    
-    glutDisplayFunc(DrawGLScene); 
+
+    glutDisplayFunc(DrawGLScene);
     glutKeyboardFunc(keyboardFunc);
-    
+
     glutMainLoop();
-    
-    
-        //CUT_SAFE_CALL( cutStopTimer( timer));
-        //    printf( "Time: \%f(ms)\n", cutGetTimerValue( timer));
-        //    CUT_SAFE_CALL( cutDeleteTimer( timer));
-    
-    /*for (i=0;i<numElements;i++){
-     printf("value %f   %f  Cluster %i  \n",h_odata[i].x,h_odata[i].y,h_odata[i].index_cluster);
-     }*/
-        // cleanup memory
-    free( h_idata);
-    free( h_odata);
-    CUDA_SAFE_CALL(cudaFree(d_idata));
-    CUT_EXIT(argc, argv);
-    
-    /*FINE MAIN*/
+
+    // cleanup memory
+    free(h_idata);
+    free(h_centroids);
+    free(g_colorArray);
     return 0;
 }
-
-
-
-
-
-
-
-
-
-
-
